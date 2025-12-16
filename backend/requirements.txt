@@ -1,0 +1,9 @@
+﻿fastapi
+uvicorn[standard]
+asyncpg
+redis
+pydantic
+httpx
+python-dotenv
+scikit-learn
+numpy

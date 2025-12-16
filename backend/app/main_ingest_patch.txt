@@ -1,0 +1,22 @@
+﻿@app.post('/api/v1/metrics')
+async def ingest(payload: MetricIn):
+    from datetime import datetime
+
+    # convert ts string -> datetime
+    dt = datetime.fromisoformat(payload.ts.replace("Z", "+00:00"))
+
+    for name, val in payload.metrics.items():
+        await db_execute(
+            'INSERT INTO metrics (server_id, metric, value, ts) VALUES (,,,)',
+            payload.server_id, name, float(val), dt
+        )
+        message = {
+            'type': 'metric_point',
+            'server_id': payload.server_id,
+            'metric': name,
+            'value': float(val),
+            'ts': payload.ts
+        }
+        await publish(f'metrics:{payload.server_id}', message)
+
+    return {'ok': True}

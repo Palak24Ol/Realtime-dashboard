@@ -1,0 +1,155 @@
+﻿import json
+import asyncio
+from datetime import datetime
+from typing import Any, Dict
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
+from pydantic import BaseModel
+
+from .db import init_db, db_execute, db_fetch
+from .alerting import notify_slack
+from .pubsub import init_redis, publish
+
+app = FastAPI()
+WS_CONNECTIONS: Dict[str, set] = {}  # server_id -> set of WebSocket connections
+
+# Guard for redis forwarder task so we don't create duplicates (reload-safe)
+REDIS_FORWARDER_TASK: "asyncio.Task | None" = None
+
+class MetricIn(BaseModel):
+    server_id: str
+    ts: str
+    metrics: dict
+
+@app.on_event("startup")
+async def startup():
+    global REDIS_FORWARDER_TASK
+    await init_db()
+    await init_redis()
+    # start forwarder only once
+    if REDIS_FORWARDER_TASK is None or REDIS_FORWARDER_TASK.done():
+        REDIS_FORWARDER_TASK = asyncio.create_task(start_redis_forwarder())
+
+@app.on_event("shutdown")
+async def shutdown():
+    global REDIS_FORWARDER_TASK
+    if REDIS_FORWARDER_TASK and not REDIS_FORWARDER_TASK.done():
+        REDIS_FORWARDER_TASK.cancel()
+        try:
+            await REDIS_FORWARDER_TASK
+        except asyncio.CancelledError:
+            pass
+
+@app.post("/api/v1/metrics")
+async def ingest(payload: MetricIn):
+    try:
+        dt = datetime.fromisoformat(payload.ts.replace("Z", "+00:00"))
+    except Exception:
+        dt = datetime.utcnow()
+
+    for name, val in payload.metrics.items():
+        try:
+            await db_execute(
+                "INSERT INTO metrics (server_id, metric, value, ts) VALUES (,,,)",
+                payload.server_id, name, float(val), dt
+            )
+        except Exception as e:
+            print("db insert error:", e)
+
+        message = {
+            "type": "metric_point",
+            "server_id": payload.server_id,
+            "metric": name,
+            "value": float(val),
+            "ts": payload.ts
+        }
+        try:
+            await publish(f"metrics:{payload.server_id}", message)
+        except Exception as e:
+            print("publish error:", e)
+
+    return {"ok": True}
+
+@app.get("/api/v1/anomalies")
+async def get_anomalies(server_id: str = Query(...), limit: int = Query(50)):
+    rows = await db_fetch(
+        "SELECT created_at, server_id, metric, score, details FROM anomalies WHERE server_id =  ORDER BY created_at DESC LIMIT ",
+        server_id, limit
+    )
+    result = []
+    for r in rows:
+        result.append({
+            "created_at": str(r["created_at"]),
+            "server_id": str(r["server_id"]),
+            "metric": r["metric"],
+            "score": float(r["score"]),
+            "details": r["details"]
+        })
+    return {"anomalies": result}
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    subs = []
+    try:
+        data = await ws.receive_json()
+        subs = data.get("subscribe", [])
+        for s in subs:
+            WS_CONNECTIONS.setdefault(s, set()).add(ws)
+        while True:
+            await asyncio.sleep(1)
+    except WebSocketDisconnect:
+        for s in subs:
+            if s in WS_CONNECTIONS:
+                WS_CONNECTIONS[s].discard(ws)
+                if not WS_CONNECTIONS[s]:
+                    del WS_CONNECTIONS[s]
+    except Exception as e:
+        print("websocket error:", e)
+        for s in subs:
+            if s in WS_CONNECTIONS:
+                WS_CONNECTIONS[s].discard(ws)
+                if not WS_CONNECTIONS[s]:
+                    del WS_CONNECTIONS[s]
+
+async def start_redis_forwarder():
+    r = await init_redis()
+    try:
+        async with r.pubsub() as ps:
+            await ps.psubscribe("metrics:*", "alerts:*")
+            print("redis forwarder subscribed to metrics:* and alerts:*")
+            async for message in ps.listen():
+                if not message:
+                    await asyncio.sleep(0.001)
+                    continue
+                mtype = message.get("type")
+                if mtype not in ("message", "pmessage"):
+                    continue
+                data = message.get("data")
+                if isinstance(data, str):
+                    try:
+                        payload = json.loads(data)
+                    except Exception:
+                        continue
+                else:
+                    payload = data
+                if not isinstance(payload, dict):
+                    continue
+                sid = payload.get("server_id")
+                if not sid:
+                    continue
+                conns = WS_CONNECTIONS.get(sid, set())
+                dead = []
+                for ws in list(conns):
+                    try:
+                        await ws.send_json(payload)
+                    except Exception:
+                        dead.append(ws)
+                for ws in dead:
+                    conns.discard(ws)
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        print("redis forwarder error:", exc)
+        await asyncio.sleep(1)
+        await start_redis_forwarder()

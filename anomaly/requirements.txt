@@ -1,0 +1,5 @@
+﻿asyncpg
+redis
+numpy
+scikit-learn
+python-dotenv
